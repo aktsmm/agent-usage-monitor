@@ -9,8 +9,8 @@ WSL、独自クラウドバックエンドを必要としません。
 画像は架空データです。実アカウントのUsage・認証・ローカルパスは含みません。
 [ライト表示](docs/images/usage-demo-light.png)。
 
-**0.2.19は履歴の二重計上の補正、履歴画面の折りたたみと期間の見方の改善を行います。** 配布物は未署名です。
-[変更内容と検証の限界](docs/release-notes-0.2.19.md)を確認してください。
+**0.2.20は、Codex CLIを入れ直した後に起動できなくなる問題を直します。** 配布物は未署名です。
+[変更内容と検証の限界](docs/release-notes-0.2.20.md)を確認してください。
 
 ## できること
 
@@ -182,10 +182,15 @@ Codexの限定fallbackを有効化すると、公式 `codex app-server` で
 `initialize / initialized / account/read(refreshToken:false) / account/rateLimits/read` のみ実行します。
 推論やcredit消費は呼びません。CLIは取得時だけ起動し期限・終了を管理します。
 **fallbackも同じbackendを使うためサービス障害には効きません。**
-初回自動設定では、PATHの絶対ディレクトリにある`codex.exe`、または公式npm packageの
-Windows x64ネイティブEXEを確認できた場合だけfallbackを既定で有効にします。
+初回自動設定では、PATHの絶対ディレクトリにある`codex.exe`、公式npm packageの
+Windows x64ネイティブEXE、またはWinGet版の`codex-x86_64-pc-windows-msvc.exe`を確認できた場合だけ
+fallbackを既定で有効にします。
 相対PATH・現在の作業ディレクトリ・任意shell shimは実行しません。
 実行ファイルがなくても直接HTTPで確認できれば自動設定できます。保存済みの手動fallback選択は維持します。
+保存済みの`codex.exe`や`gh.exe`が再インストールなどで無くなった場合、アプリは起動を続け、
+取得時にPATH上の公式CLIを探し直します（アカウントの照合は変わりません）。
+設定画面でCodexのfallbackまたは実行ファイルを変更して保存するときは、そのファイルの存在を確認します。
+起動できない場合のダイアログは、理由と読み込みに失敗したファイルを表示します。
 
 ### 初回・旧版移行・再検出
 
