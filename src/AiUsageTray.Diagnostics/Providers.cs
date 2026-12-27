@@ -36,8 +36,8 @@ public sealed class CopilotProvider(UsageHttp http, string expectedLogin, string
     protected override async Task<FetchResult> FetchCoreAsync(CancellationToken cancellationToken)
     {
         var token = credentialTarget is null
-            ? await OfficialCli.GithubTokenAsync(executable ?? OfficialCli.Resolve("gh") ??
-                throw new UsageException(FailureKind.Cli, "github_cli_missing"), expectedLogin, cancellationToken, commands)
+            ? await OfficialCli.GithubTokenAsync(OfficialCli.ResolveConfigured(executable, "gh"),
+                expectedLogin, cancellationToken, commands)
             : WindowsCredential.Read(credentialTarget);
         if (string.IsNullOrWhiteSpace(token))
             throw new UsageException(FailureKind.MissingCredential, "github_token_missing");
@@ -144,7 +144,8 @@ public sealed record CodexCredential([property: JsonIgnore] string AccessToken, 
 }
 
 public sealed class CodexProvider(UsageHttp http, string codexHome, string expectedEmail,
-    string codexExecutable, bool allowCliFallback, string? expectedAccount = null) : SafeProvider
+    string codexExecutable, bool allowCliFallback, string? expectedAccount = null,
+    Func<string, string?>? cliResolver = null) : SafeProvider
 {
     protected override async Task<FetchResult> FetchCoreAsync(CancellationToken cancellationToken)
     {
@@ -182,7 +183,8 @@ public sealed class CodexProvider(UsageHttp http, string codexHome, string expec
 
     public async Task<FetchResult> FetchCliAsync(AccountKey account, CancellationToken cancellationToken)
     {
-        using var process = ReadOnlyProcess.Start(OfficialCli.ValidateExecutable(codexExecutable), ["app-server"], codexHome);
+        using var process = ReadOnlyProcess.Start(
+            OfficialCli.ResolveConfigured(codexExecutable, "codex", cliResolver), ["app-server"], codexHome);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(TimeSpan.FromSeconds(20));
         var errors = ReadOnlyProcess.DiscardErrorsAsync(process, deadline.Token);

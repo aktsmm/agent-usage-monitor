@@ -17,13 +17,53 @@ public static class OfficialCli
             if (!Path.IsPathFullyQualified(directory)) continue;
             var candidate = Path.Combine(directory, name + ".exe");
             if (File.Exists(candidate)) return ValidateExecutable(candidate);
-            if (name != "codex" || !File.Exists(Path.Combine(directory, "codex.cmd"))) continue;
-            // Resolve the official npm package's native binary, never execute a shell shim.
+            if (name != "codex") continue;
+            // WinGet keeps the release file name when it puts the package folder itself on PATH.
+            candidate = Path.Combine(directory, WinGetCodex);
+            if (File.Exists(candidate)) return ValidateExecutable(candidate);
+            if (!File.Exists(Path.Combine(directory, "codex.cmd"))) continue;
+            // Resolve the native binary behind an npm or WinGet shim, never execute a shell shim.
             candidate = Path.Combine(directory, "node_modules", "@openai", "codex", "node_modules",
                 "@openai", "codex-win32-x64", "vendor", "x86_64-pc-windows-msvc", "bin", "codex.exe");
             if (File.Exists(candidate)) return ValidateExecutable(candidate);
+            candidate = WinGetPackagedCodex(directory);
+            if (candidate is not null) return ValidateExecutable(candidate);
         }
         return null;
+    }
+
+    private const string WinGetCodex = "codex-x86_64-pc-windows-msvc.exe";
+
+    // Only the WinGet Links folder maps to the sibling Packages folder, and only for the official source.
+    private static string? WinGetPackagedCodex(string directory)
+    {
+        var links = Path.TrimEndingDirectorySeparator(directory);
+        var winGet = Path.GetDirectoryName(links);
+        if (winGet is null || !string.Equals(Path.GetFileName(links), "Links", StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(Path.GetFileName(winGet), "WinGet", StringComparison.OrdinalIgnoreCase))
+            return null;
+        try
+        {
+            var packages = Path.Combine(winGet, "Packages");
+            if (!Directory.Exists(packages)) return null;
+            return Directory.EnumerateDirectories(packages, "OpenAI.Codex_Microsoft.Winget.Source_*")
+                .Order(StringComparer.OrdinalIgnoreCase)
+                .Select(package => Path.Combine(package, WinGetCodex))
+                .FirstOrDefault(File.Exists);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
+    }
+
+    /// <summary>A configured CLI can move when the user updates or reinstalls it; only then look up the official one again.</summary>
+    public static string ResolveConfigured(string? configured, string name, Func<string, string?>? resolver = null)
+    {
+        bool moved = string.IsNullOrWhiteSpace(configured) || Path.IsPathFullyQualified(configured) &&
+            string.Equals(Path.GetExtension(configured), ".exe", StringComparison.OrdinalIgnoreCase) &&
+            !File.Exists(configured);
+        if (!moved) return ValidateExecutable(configured!);
+        return (resolver is null ? Resolve(name) : resolver(name))
+            ?? throw new UsageException(FailureKind.Cli,
+                name == "gh" ? "github_cli_missing" : "absolute_cli_executable_required");
     }
 
     public static string ValidateExecutable(string path)

@@ -113,6 +113,7 @@ public sealed class TrayHost
 
     private async Task InitializeAsync()
     {
+        string? loading = null;
         try
         {
             profile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AiUsageTray");
@@ -123,10 +124,14 @@ public sealed class TrayHost
             tray.Lifecycle = kind => diagnostics.Write(kind, shutdownReason);
             tray.StartHeartbeat();
             settingsPath = Path.Combine(profile, "settings.json");
+            loading = Path.Combine(profile, "state.json");
             state = await store.LoadAsync(stopping.Token);
+            loading = Path.Combine(profile, "history-settings.json");
             history = await HistoryService.LoadAsync(profile, stopping.Token);
             historyCommands = new(history);
+            loading = null;
             await history.RecordAsync(DailyHistory.Import(state), state.Polling.MaximumAge, stopping.Token);
+            loading = settingsPath;
             settings = await DesktopSettings.LoadAsync(settingsPath, stopping.Token);
             settings = settings.PinExisting(state);
             if (!args.Contains("--profile"))
@@ -134,6 +139,7 @@ public sealed class TrayHost
             foreach (var provider in Enum.GetValues<Provider>())
                 state.Bind(provider, settings.SelectionId(provider), ExtraAccountIds(settings));
             await settings.SaveAsync(settingsPath, stopping.Token);
+            loading = null;
             usageStrip = new NativeUsageStrip(tray.Handle, () => ShowPanel(false),
                 (x, y) => tray.ShowMenu(x, y), async position => await SaveStripPositionAsync(position),
                 error =>
@@ -162,7 +168,9 @@ public sealed class TrayHost
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or UsageException or Win32Exception)
         {
             RecordFatal(ex);
-            NativeTray.ShowError(Locale.Format(UiText.InitializationFailed, ex.GetType().Name), Locale);
+            var detail = ex is UsageException usage ? Locale.Error(usage.SafeCode) : ex.GetType().Name;
+            if (loading is not null) detail += Environment.NewLine + loading;
+            NativeTray.ShowError(Locale.Format(UiText.InitializationFailed, detail), Locale);
             await ExitAsync(reason: HostShutdownReason.InitializationFailed);
         }
     }
@@ -568,6 +576,7 @@ public sealed class TrayHost
         updated.Validate(); defaults.Validate();
         foreach (var rule in rules) rule.Rules.Validate();
         var previous = settings;
+        updated.ValidateCliSelection(previous);
         if (args.Contains("--profile") && updated.StartAtLogon != previous.StartAtLogon)
             throw new UsageException(FailureKind.Forbidden, "verification_startup_blocked");
         await updated.SaveAsync(settingsPath, cancellationToken);
