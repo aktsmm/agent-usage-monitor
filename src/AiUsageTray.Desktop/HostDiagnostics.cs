@@ -21,7 +21,8 @@ public enum HostEvent
 public enum HostShutdownReason { None, TrayMenu, WindowClose, Update, InitializationFailed, ProfileInUse }
 
 public sealed record HostRunRecord(DateTimeOffset At, Guid RunId, int Pid, string Version,
-    HostEvent Event, HostShutdownReason Reason, int? ExitCode, string? ExceptionType, string[]? Frames);
+    HostEvent Event, HostShutdownReason Reason, int? ExitCode, string? ExceptionType, string[]? Frames,
+    string? Code = null);
 
 /// <summary>Local lifecycle evidence only; never serialize exception messages or source paths.</summary>
 public sealed class HostDiagnostics
@@ -63,7 +64,7 @@ public sealed class HostDiagnostics
                 method?.DeclaringType?.Assembly == typeof(Diagnostics.ReadOnlyProcess).Assembly)
             .Take(16).Select(method => method!.DeclaringType!.FullName + "." + method.Name).ToArray();
         var record = new HostRunRecord(DateTimeOffset.UtcNow, runId, Environment.ProcessId, version,
-            kind, reason, exitCode, exception?.GetType().FullName, frames);
+            kind, reason, exitCode, exception?.GetType().FullName, frames, (exception as Core.UsageException)?.SafeCode);
         var bytes = JsonSerializer.SerializeToUtf8Bytes(record);
         if (bytes.Length > 16_384) throw new IOException("host_evidence_too_large");
         lock (gate)

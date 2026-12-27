@@ -151,13 +151,23 @@ public sealed record DesktopSettings
         ValidatePrimary();
     }
 
+    /// <summary>
+    /// A CLI that moved after it was saved must not stop startup or unrelated saves, so its file is checked
+    /// only when the user changes the Codex fallback selection.
+    /// </summary>
+    public void ValidateCliSelection(DesktopSettings previous)
+    {
+        if (CodexEnabled && CodexCliFallback && !File.Exists(CodexExecutable) &&
+            (!previous.CodexCliFallback || CodexExecutable != previous.CodexExecutable))
+            throw new UsageException(FailureKind.Schema, "settings_invalid");
+    }
+
     private void ValidatePrimary()
     {
         if (Version != 1 || ConnectionResults is null || !Enum.IsDefined(Language) ||
             !Enum.IsDefined(CopilotMode) || !Enum.IsDefined(CodexMode) || !Enum.IsDefined(ClaudeMode) ||
             CopilotEnabled && string.IsNullOrWhiteSpace(GithubLogin) ||
-            CodexEnabled && (string.IsNullOrWhiteSpace(CodexEmail) ||
-                string.IsNullOrWhiteSpace(CodexHome) || (CodexCliFallback && !File.Exists(CodexExecutable))) ||
+            CodexEnabled && (string.IsNullOrWhiteSpace(CodexEmail) || string.IsNullOrWhiteSpace(CodexHome)) ||
             ClaudeEnabled && (string.IsNullOrWhiteSpace(ClaudeSnapshot) || string.IsNullOrWhiteSpace(ClaudeAccountLabel)) ||
             Theme is not ("Dark" or "Light"))
             throw new UsageException(FailureKind.Schema, "settings_invalid");

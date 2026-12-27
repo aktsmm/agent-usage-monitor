@@ -841,6 +841,74 @@ AsyncTest("restart retains disabled choices, detected pin and update opt-out wit
     }
     finally { Directory.Delete(home, true); }
 });
+AsyncTest("a moved Codex CLI never stops startup and is checked only when the user changes it", async () =>
+{
+    var home = Path.Combine(Path.GetTempPath(), $"ai-usage-settings-{Guid.NewGuid():N}");
+    Directory.CreateDirectory(home);
+    try
+    {
+        var saved = new DesktopSettings { CopilotMode = ConnectionMode.Disabled }
+            .ApplyProbe(Verified(Provider.Codex) with { Executable = Environment.ProcessPath! }) with
+        { Theme = "Light" };
+        var path = Path.Combine(home, "settings.json");
+        await saved.SaveAsync(path, default);
+        var removed = Path.Combine(home, "removed", "codex.exe");
+        await File.WriteAllTextAsync(path, (await File.ReadAllTextAsync(path)).Replace(
+            JsonSerializer.Serialize(Environment.ProcessPath), JsonSerializer.Serialize(removed)));
+
+        var restarted = await DesktopSettings.LoadAsync(path, default);
+        Equal(removed, restarted.CodexExecutable);
+        await restarted.SaveAsync(path, default);
+        (restarted with { Theme = "Dark" }).ValidateCliSelection(restarted);
+        restarted.ValidateCliSelection(restarted with { CodexEnabled = false });
+
+        foreach (var (updated, previous) in new[]
+        {
+            (restarted with { CodexExecutable = Path.Combine(home, "typo.exe") }, restarted),
+            (restarted, restarted with { CodexCliFallback = false })
+        })
+        {
+            try { updated.ValidateCliSelection(previous); }
+            catch (UsageException ex) when (ex.SafeCode == "settings_invalid") { continue; }
+            throw new InvalidOperationException("Expected a changed missing CLI to be rejected");
+        }
+    }
+    finally { Directory.Delete(home, true); }
+});
+Test("CLI resolution finds WinGet Codex and replaces only a configured executable that is gone", () =>
+{
+    var root = Path.Combine(Path.GetTempPath(), $"ai-usage-winget-{Guid.NewGuid():N}");
+    var links = Path.Combine(root, "WinGet", "Links");
+    var package = Path.Combine(root, "WinGet", "Packages", "OpenAI.Codex_Microsoft.Winget.Source_8wekyb3d8bbwe");
+    Directory.CreateDirectory(links);
+    Directory.CreateDirectory(package);
+    try
+    {
+        var native = Path.Combine(package, "codex-x86_64-pc-windows-msvc.exe");
+        File.WriteAllText(native, "");
+        True(OfficialCli.Resolve("codex", links) is null);
+        File.WriteAllText(Path.Combine(links, "codex.cmd"), "");
+        Equal(native, OfficialCli.Resolve("codex", links));
+        Equal(native, OfficialCli.Resolve("codex", package));
+        var elsewhere = Path.Combine(root, "Tools", "Links");
+        Directory.CreateDirectory(elsewhere);
+        File.WriteAllText(Path.Combine(elsewhere, "codex.cmd"), "");
+        Directory.CreateDirectory(Path.Combine(root, "Tools", "Packages", Path.GetFileName(package)));
+        File.WriteAllText(Path.Combine(root, "Tools", "Packages", Path.GetFileName(package), Path.GetFileName(native)), "");
+        True(OfficialCli.Resolve("codex", elsewhere) is null);
+
+        var gone = Path.Combine(root, "gone", "codex.exe");
+        Equal(native, OfficialCli.ResolveConfigured(gone, "codex", _ => native));
+        Equal(native, OfficialCli.ResolveConfigured(native, "codex", _ => throw new InvalidOperationException()));
+        foreach (var (configured, found) in new[] { ("codex.cmd", native), ("relative\\codex.exe", native), (gone, null) })
+        {
+            try { OfficialCli.ResolveConfigured(configured, "codex", _ => found); }
+            catch (UsageException ex) when (ex.Kind == FailureKind.Cli) { continue; }
+            throw new InvalidOperationException("Expected the executable guard for " + configured);
+        }
+    }
+    finally { Directory.Delete(root, true); }
+});
 Test("GitHub status uses one active account and rejects ambiguity", () =>
 {
     Equal("sample-user", OfficialCli.ActiveGithubLogin(Json("""
@@ -1160,6 +1228,10 @@ AsyncTest("Codex bounded RPC fallback stays on the pinned account and closes its
         True(result.Succeeded);
         Equal(UsageSource.CodexCli, result.Snapshots.Single().Source);
         Equal("direct_http_401", result.Failures.Single().Code);
+        // The saved CLI was removed by a reinstall: the official one found on PATH is used instead.
+        var moved = new CodexProvider(http, home, "sample@example.test", Path.Combine(home, "removed", "codex.exe"),
+            true, AccountKey.FromIdentity(Provider.Codex, "initial-id").Id, _ => Environment.ProcessPath!);
+        Equal(UsageSource.CodexCli, (await moved.FetchAsync(default)).Snapshots.Single().Source);
         await File.WriteAllTextAsync(Path.Combine(home, "synthetic-switch"), "");
         result = await provider.FetchAsync(default);
         True(!result.Succeeded);
