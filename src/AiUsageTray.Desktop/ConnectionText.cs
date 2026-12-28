@@ -25,6 +25,23 @@ public static class ConnectionText
             _ => UiText.FailureStorage
         });
 
+    /// <summary>One line for an account that stopped updating: since when, why, and what to do.</summary>
+    public static string Outage(FetchOutage outage, AccountProfile profile, UiLocalizer locale)
+    {
+        bool signIn = outage.Kind is FailureKind.Unauthorized or FailureKind.MissingCredential;
+        var hint = profile.Provider switch
+        {
+            Provider.Copilot when profile.VscodeUserId is not null && signIn => UiText.OutageHintVscode,
+            Provider.Copilot when profile.CredentialTarget is null && signIn => UiText.OutageHintGithub,
+            Provider.Codex when signIn => UiText.OutageHintCodex,
+            _ when FetchOutages.NeedsUserAction(outage.Kind) => UiText.OutageHintSettings,
+            _ => UiText.OutageHintWait
+        };
+        var since = (outage.Since ?? outage.LastAttempt).ToOffset(JapaneseCalendar.Offset);
+        return locale.Format(UiText.OutageLine, since.ToString("g", locale.Culture),
+            Failure(new(outage.Kind, outage.Code, outage.LastAttempt), locale), locale.Text(hint));
+    }
+
     public static string Probe(ConnectionProbe probe, UiLocalizer? localizer = null)
     {
         var locale = localizer ?? new();

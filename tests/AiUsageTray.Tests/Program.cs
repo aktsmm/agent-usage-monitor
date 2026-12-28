@@ -909,6 +909,52 @@ Test("CLI resolution finds WinGet Codex and replaces only a configured executabl
     }
     finally { Directory.Delete(root, true); }
 });
+Test("a stopped account is announced once: quickly when the user must act, after a day otherwise", () =>
+{
+    var state = new UsageState();
+    var at = DateTimeOffset.Parse("2026-12-01T09:00:00+09:00");
+    FetchResult Failed(FailureKind kind, DateTimeOffset when) => FetchResult.Failed(new(kind, "synthetic", when));
+    var success = new FetchResult([], []);
+    int Announced(string slot, FailureKind kind, TimeSpan from, TimeSpan until, TimeSpan? step = null)
+    {
+        int count = 0;
+        for (var t = from; t <= until; t += step ?? TimeSpan.FromHours(1))
+            if (FetchOutages.Record(state, slot, Failed(kind, at + t), at + t) is not null) count++;
+        return count;
+    }
+    var hour = TimeSpan.FromHours(1);
+    Equal(0, Announced("login", FailureKind.Unauthorized, TimeSpan.Zero, TimeSpan.FromMinutes(55), TimeSpan.FromMinutes(5)));
+    Equal(1, Announced("login", FailureKind.Unauthorized, hour, 72 * hour));
+    Equal(0, Announced("network", FailureKind.Network, TimeSpan.Zero, 23 * hour));
+    Equal(1, Announced("network", FailureKind.Network, 24 * hour, 48 * hour));
+    True(!FetchOutages.IsVisible(new("s", at, at, FailureKind.Network, "c"), at));
+    True(FetchOutages.IsVisible(new("s", at, at, FailureKind.Unauthorized, "c"), at));
+
+    // A flapping login does not announce again within a day; a later new run does.
+    Equal(1, Announced("flap", FailureKind.Unauthorized, TimeSpan.Zero, hour));
+    FetchOutages.Record(state, "flap", success, at + 2 * hour);
+    True(state.Outages.Single(o => o.Slot == "flap").Since is null);
+    Equal(0, Announced("flap", FailureKind.Unauthorized, 3 * hour, 10 * hour));
+    FetchOutages.Record(state, "flap", success, at + 100 * hour);
+    True(state.Outages.All(o => o.Slot != "flap"));
+    Equal(1, Announced("flap", FailureKind.Unauthorized, 101 * hour, 103 * hour));
+
+    // A long silence (PC off) restarts the timing of a run that was not announced yet.
+    FetchOutages.Record(state, "sleep", Failed(FailureKind.Network, at), at);
+    True(FetchOutages.Record(state, "sleep", Failed(FailureKind.Network, at + 48 * hour), at + 48 * hour) is null);
+    Equal(at + 48 * hour, state.Outages.Single(o => o.Slot == "sleep").Since);
+    state.Validate();
+});
+Test("outage lines name the sign-in command for the service", () =>
+{
+    var locale = new UiLocalizer(DisplayLanguage.English);
+    var at = DateTimeOffset.Parse("2026-12-24T18:31:00+09:00");
+    string Line(Provider provider, FailureKind kind) => ConnectionText.Outage(new("s", at, at, kind, "synthetic"),
+        new AccountProfile { Id = "s", Provider = provider }, locale);
+    True(Line(Provider.Copilot, FailureKind.Unauthorized).Contains("gh auth login -h github.com"));
+    True(Line(Provider.Codex, FailureKind.MissingCredential).Contains("codex login"));
+    True(!Line(Provider.Copilot, FailureKind.Network).Contains("gh auth login"));
+});
 Test("GitHub status uses one active account and rejects ambiguity", () =>
 {
     Equal("sample-user", OfficialCli.ActiveGithubLogin(Json("""

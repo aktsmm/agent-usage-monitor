@@ -372,5 +372,11 @@ Usage用のtokenは更新先へ送りません。</value></data>
   <data name="PeriodUnitsExplanation" xml:space="preserve"><value>pt: 使用率の増加幅です（12%から13%なら1 pt。料金やtoken数ではありません）。クレジット: 上限なしの枠でAPIが報告する使用クレジットで、分母はありません。</value></data>
   <data name="PeriodFewRecords" xml:space="preserve"><value>記録が少ない</value></data>
   <data name="HistoryRecoveryExcluded" xml:space="preserve"><value>除外: {0} {1}。APIが一時的に0を返したあと元の値へ戻ったため、戻り分は新しい使用ではありません。</value></data>
+  <data name="OutageLine" xml:space="preserve"><value>{0}から使用量を取得できていません。{1} {2}</value></data>
+  <data name="OutageHintGithub" xml:space="preserve"><value>gh auth login -h github.com で再ログインしてください。</value></data>
+  <data name="OutageHintVscode" xml:space="preserve"><value>VS Codeで対象のGitHubアカウントに再サインインしてください。</value></data>
+  <data name="OutageHintCodex" xml:space="preserve"><value>codex login で再ログインしてください。</value></data>
+  <data name="OutageHintSettings" xml:space="preserve"><value>接続設定でアカウントと実行ファイルを確認してください。</value></data>
+  <data name="OutageHintWait" xml:space="preserve"><value>自動で再試行しています。続く場合はネットワークとサービスの状態を確認してください。</value></data>
   <data name="HistoryGraphGuidanceAbove" xml:space="preserve"><value>日目安はグラフの表示範囲より上です。選択日の詳細をご確認ください。</value></data>
 </root>
