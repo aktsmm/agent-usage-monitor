@@ -28,6 +28,7 @@ public sealed class TrayHost
     private readonly Dictionary<Provider, UsageFailure?> failures = [];
     private readonly HashSet<Provider> verifiedSelections = [];
     private readonly HashSet<string> verifiedAccounts = [];
+    private DateOnly releasedOn;
     private static HashSet<string> ExtraAccountIds(DesktopSettings s) => s.ExtraAccounts.Select(p => p.ExpectedAccount).OfType<string>().ToHashSet();
     private bool IsVisible(QuotaSnapshot s) => verifiedSelections.Contains(s.Key.Account.Provider) || verifiedAccounts.Contains(s.Key.Account.Id);
     private UsageState state = new();
@@ -708,6 +709,12 @@ public sealed class TrayHost
                 await stateGate.WaitAsync(stopping.Token);
                 try { await history!.RetryAsync(state.Polling.MaximumAge, stopping.Token); }
                 finally { stateGate.Release(); }
+                var today = JapaneseCalendar.Date(DateTimeOffset.UtcNow);
+                if (releasedOn != today)
+                {
+                    releasedOn = today;
+                    await ReleaseStoredDeltasAsync();
+                }
                 using var wait = CancellationTokenSource.CreateLinkedTokenSource(stopping.Token);
                 var delay = Task.Delay(state.Polling.Interval, wait.Token);
                 var requested = refresh.WaitAsync(wait.Token);
@@ -733,6 +740,35 @@ public sealed class TrayHost
             lastError = "usage_polling_stopped:" + ex.GetType().Name;
             diagnostics?.Write(HostEvent.PollingStopped, exception: ex);
             tray.Notify(Locale.Text(UiText.AgentUsage), Locale.Error(lastError), error: true);
+        }
+    }
+
+    // Keeps state.json, which is rewritten after every fetch, to the recent deltas the screens read.
+    private async Task ReleaseStoredDeltasAsync()
+    {
+        try
+        {
+            List<UsageDelta> candidates;
+            HistoryStore source;
+            await stateGate.WaitAsync(stopping.Token);
+            try { (candidates, source) = (HistoryRetention.ReleaseCandidates(state, DateTimeOffset.UtcNow), history!.Store); }
+            finally { stateGate.Release(); }
+            if (candidates.Count == 0) return;
+            // Reading months of day files takes seconds: do it without blocking the screens.
+            var stored = await Task.Run(() => source.FindStoredAsync(candidates, stopping.Token), stopping.Token);
+            if (stored.Count == 0) return;
+            await stateGate.WaitAsync(stopping.Token);
+            try
+            {
+                HistoryRetention.Release(state, stored, DateTimeOffset.UtcNow);
+                await store!.SaveAsync(state, stopping.Token);
+            }
+            finally { stateGate.Release(); }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or UsageException)
+        {
+            // Nothing is lost: the state keeps every delta and the next day tries again.
+            diagnostics?.Write(HostEvent.PollingFault, exception: ex);
         }
     }
 

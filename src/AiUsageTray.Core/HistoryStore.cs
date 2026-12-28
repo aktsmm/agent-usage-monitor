@@ -102,6 +102,28 @@ public sealed class HistoryStore
         return day;
     }
 
+    /// <summary>
+    /// Returns the deltas whose records are in every raw day file they belong to. A day that cannot be read
+    /// holds nothing, so its deltas stay with the caller. History files are only read.
+    /// </summary>
+    public async Task<IReadOnlyList<UsageDelta>> FindStoredAsync(
+        IReadOnlyList<UsageDelta> deltas, CancellationToken cancellationToken)
+    {
+        await ValidateOwnershipAsync(cancellationToken);
+        var candidates = deltas.Select(delta => (Delta: delta, Id: HistoryRecord.IdFor(delta),
+            From: JapaneseCalendar.Date(delta.From), To: JapaneseCalendar.Date(delta.To))).ToArray();
+        var days = new Dictionary<DateOnly, HashSet<string>>();
+        foreach (var date in candidates.SelectMany(c => c.Delta.Kind == DeltaKind.Consumption
+                     ? new[] { c.From, c.To } : new[] { c.To }).Distinct().Order())
+        {
+            try { days[date] = (await LoadDayAsync(date, cancellationToken)).Records.Select(r => r.Id).ToHashSet(); }
+            catch (Exception ex) when (ex is UsageException or IOException or UnauthorizedAccessException
+                or JsonException) { days[date] = []; }
+        }
+        return candidates.Where(c => days[c.To].Contains(c.Id) &&
+            (c.Delta.Kind != DeltaKind.Consumption || days[c.From].Contains(c.Id))).Select(c => c.Delta).ToArray();
+    }
+
     private async Task<HistoryMonth> LoadMonthAsync(DateOnly date, CancellationToken cancellationToken)
     {
         var path = SummaryPath(date);

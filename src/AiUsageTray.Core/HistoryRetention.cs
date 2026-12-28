@@ -4,6 +4,26 @@ public static class HistoryRetention
 {
     public const int Days = 90;
 
+    /// <summary>Guidance reads at most the current week, so older deltas in the state are only a second copy of history.</summary>
+    public const int RecentDays = 8;
+
+    /// <summary>Old deltas the state may give up once the history store is verified to hold them.</summary>
+    public static List<UsageDelta> ReleaseCandidates(UsageState state, DateTimeOffset now)
+    {
+        // An account that stopped reporting still shows the week of its last observation.
+        var seen = state.Latest.GroupBy(s => s.Key).ToDictionary(g => g.Key, g => g.Max(s => s.ObservedAt));
+        return state.Deltas.Where(d =>
+            d.To < (seen.TryGetValue(d.Key, out var last) && last < now ? last : now).AddDays(-RecentDays)).ToList();
+    }
+
+    public static void Release(UsageState state, IEnumerable<UsageDelta> stored, DateTimeOffset now)
+    {
+        // By instance: only the very deltas that were verified leave, not others that merely compare equal.
+        var released = new HashSet<UsageDelta>(stored, ReferenceEqualityComparer.Instance);
+        state.Deltas.RemoveAll(released.Contains);
+        Prune(state, now);
+    }
+
     public static void Prune(UsageState state, DateTimeOffset now,
         IReadOnlySet<string>? verifiedArchivedRecords = null)
     {
