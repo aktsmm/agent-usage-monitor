@@ -15,7 +15,12 @@ public sealed record HistoryRecord(int Version, string Id, QuotaSnapshot Snapsho
         return record;
     }
 
-    private string ContentId() => Convert.ToHexString(SHA256.HashData(
+    /// <summary>The id the record of this delta has; it depends on the delta only.</summary>
+    public static string IdFor(UsageDelta delta) => Hash(1, delta);
+
+    private string ContentId() => Hash(Version, Delta);
+
+    private static string Hash(int Version, UsageDelta Delta) => Convert.ToHexString(SHA256.HashData(
         JsonSerializer.SerializeToUtf8Bytes(new { Version, Delta }, StateStore.JsonOptions)));
 
     public void Validate()

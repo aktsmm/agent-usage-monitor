@@ -1016,6 +1016,41 @@ static class HistoryTests
             Equal(notices, state.Notifications.Count);
             Equal(1, state.Baselines.Count);
         });
+        TestFiles("history lets the state release old deltas only when every day file holds them", async f =>
+        {
+            var state = new UsageState();
+            var midnight = At.AddDays(1);
+            foreach (var (at, used) in new[] { (At, 10m), (At.AddMinutes(5), 12m), (midnight.AddMinutes(-2), 13m),
+                         (midnight.AddMinutes(3), 15m), (At.AddDays(12), 30m), (At.AddDays(12).AddMinutes(5), 31m) })
+                UsageEngine.Apply(state, new([Snapshot(at) with { Used = used, UsedPercent = used }], []), at);
+            var now = At.AddDays(12).AddMinutes(10);
+            var candidates = HistoryRetention.ReleaseCandidates(state, now);
+            Equal(4, candidates.Count);
+            // An account that stopped reporting keeps the week of its last observation.
+            Equal(4, HistoryRetention.ReleaseCandidates(state, now.AddDays(200)).Count);
+            var records = DailyHistory.Import(state);
+            await f.Store.AppendAsync(records[0], Gap, default);
+            Equal(1, (await f.Store.FindStoredAsync(candidates, default)).Count);
+            foreach (var record in records.Skip(1)) await f.Store.AppendAsync(record, Gap, default);
+            Equal(4, (await f.Store.FindStoredAsync(candidates, default)).Count);
+
+            // The delta across midnight needs both of its days; a day that cannot be read releases nothing.
+            var firstDay = Path.Combine(f.Store.Root, "months", "2026-10", "2026-10-12.json");
+            var nextDay = Path.Combine(f.Store.Root, "months", "2026-10", "2026-10-13.json");
+            var intact = await File.ReadAllTextAsync(firstDay);
+            await File.WriteAllTextAsync(firstDay, "{");
+            Equal(0, (await f.Store.FindStoredAsync(candidates, default)).Count);
+            await File.WriteAllTextAsync(firstDay, intact);
+            await File.WriteAllTextAsync(nextDay, "{");
+            var stored = await f.Store.FindStoredAsync(candidates, default);
+            Equal(3, stored.Count);
+
+            var before = Budgets.Summarize(state, state.Latest.Single(), weekly: true);
+            HistoryRetention.Release(state, stored, now);
+            Equal(3, state.Deltas.Count);
+            Equal(before, Budgets.Summarize(state, state.Latest.Single(), weekly: true));
+            Equal(3, DailyHistory.Import(state).Count);
+        });
         TestFiles("history migration cancellation requires approval and leaves source unchanged", async f =>
         {
             await f.Store.AppendAsync(Record(At, At.AddMinutes(5)), Gap, default);
