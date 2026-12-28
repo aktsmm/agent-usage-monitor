@@ -372,5 +372,11 @@ Shown after quota total and period are available.</value></data>
   <data name="PeriodUnitsExplanation" xml:space="preserve"><value>pt: change in the usage percentage (12% to 13% is 1 pt; not cost or tokens). Credits: usage credits reported by the API for unlimited quotas, with no denominator.</value></data>
   <data name="PeriodFewRecords" xml:space="preserve"><value>few records</value></data>
   <data name="HistoryRecoveryExcluded" xml:space="preserve"><value>Excluded: {0} {1}. The API reported 0 for a moment and then the earlier value again, so the climb back is not new usage.</value></data>
+  <data name="OutageLine" xml:space="preserve"><value>No usage fetched since {0}. {1} {2}</value></data>
+  <data name="OutageHintGithub" xml:space="preserve"><value>Sign in again with gh auth login -h github.com.</value></data>
+  <data name="OutageHintVscode" xml:space="preserve"><value>Sign in to that GitHub account again in VS Code.</value></data>
+  <data name="OutageHintCodex" xml:space="preserve"><value>Sign in again with codex login.</value></data>
+  <data name="OutageHintSettings" xml:space="preserve"><value>Check the account and executable in the connection settings.</value></data>
+  <data name="OutageHintWait" xml:space="preserve"><value>Retrying automatically. If it continues, check the network and the service status.</value></data>
   <data name="HistoryGraphGuidanceAbove" xml:space="preserve"><value>The daily guide is above the chart scale; see the selected day's details.</value></data>
 </root>

@@ -1,3 +1,6 @@
+using System.Runtime.ExceptionServices;
+using System.Text;
+
 namespace AiUsageTray.Core;
 
 public sealed record HistoryReceiptMonth(int Version, string WriterId, string Month, List<string> Ids);
@@ -15,18 +18,49 @@ public sealed class HistoryJournal
     }
 
     private string ReceiptPath(string month) => Path.Combine(folder, "receipts", month + ".json");
+    private string ReceiptLogPath(string month) => Path.Combine(folder, "receipts", month + ".log");
     private string PendingFolder => Path.Combine(folder, "pending");
 
-    private async Task<HistoryReceiptMonth> ReceiptsAsync(string month, CancellationToken cancellationToken)
+    // Ids already stored: the older whole-month JSON, plus the log that is only ever appended to.
+    private async Task<HashSet<string>> ReceiptsAsync(string month, CancellationToken cancellationToken)
     {
+        var ids = new HashSet<string>();
         var path = ReceiptPath(month);
-        if (!File.Exists(path)) return new(1, writerId, month, []);
-        var receipts = await HistoryFiles.ReadAsync<HistoryReceiptMonth>(path, cancellationToken);
-        if (receipts.Version != 1 || receipts.WriterId != writerId || receipts.Month != month ||
-            receipts.Ids is null || receipts.Ids.Any(id => id is null || id.Length != 64 || !id.All(Uri.IsHexDigit)) ||
-            receipts.Ids.Distinct().Count() != receipts.Ids.Count)
-            throw new UsageException(FailureKind.Storage, "history_receipts_invalid");
-        return receipts;
+        if (File.Exists(path))
+        {
+            var receipts = await HistoryFiles.ReadAsync<HistoryReceiptMonth>(path, cancellationToken);
+            if (receipts.Version != 1 || receipts.WriterId != writerId || receipts.Month != month ||
+                receipts.Ids is null || receipts.Ids.Any(id => id is null || !IsId(id)) ||
+                receipts.Ids.Distinct().Count() != receipts.Ids.Count)
+                throw new UsageException(FailureKind.Storage, "history_receipts_invalid");
+            ids.UnionWith(receipts.Ids);
+        }
+        var log = ReceiptLogPath(month);
+        // A line cut short by a crash is skipped; its record is queued again and the store ignores the duplicate.
+        if (File.Exists(log))
+            ids.UnionWith((await File.ReadAllLinesAsync(log, cancellationToken)).Where(IsId));
+        return ids;
+    }
+
+    private static bool IsId(string value) => value.Length == 64 && value.All(Uri.IsHexDigit);
+
+    private async Task AcknowledgeAsync(IReadOnlyList<(string Path, HistoryRecord Record)> stored,
+        CancellationToken cancellationToken)
+    {
+        foreach (var month in stored.GroupBy(e => DailyHistory.Month(JapaneseCalendar.Date(e.Record.Delta.To))))
+        {
+            var log = ReceiptLogPath(month.Key);
+            Directory.CreateDirectory(Path.GetDirectoryName(log)!);
+            HistoryFiles.RejectLinks(log);
+            // The leading newline ends a line an earlier crash may have cut short.
+            var bytes = Encoding.ASCII.GetBytes("\n" + string.Join("\n", month.Select(e => e.Record.Id)) + "\n");
+            await using var file = new FileStream(log, FileMode.Append, FileAccess.Write, FileShare.Read, 4096,
+                FileOptions.WriteThrough);
+            await file.WriteAsync(bytes, cancellationToken);
+            file.Flush(true);
+        }
+        // Only acknowledged queue entries are removed; history and archive sources are kept.
+        foreach (var entry in stored) File.Delete(entry.Path);
     }
 
     public async Task EnqueueAsync(IEnumerable<HistoryRecord> source, CancellationToken cancellationToken)
@@ -34,8 +68,7 @@ public sealed class HistoryJournal
         Directory.CreateDirectory(PendingFolder);
         foreach (var group in source.GroupBy(r => DailyHistory.Month(JapaneseCalendar.Date(r.Delta.To))))
         {
-            var receipts = await ReceiptsAsync(group.Key, cancellationToken);
-            var saved = receipts.Ids.ToHashSet();
+            var saved = await ReceiptsAsync(group.Key, cancellationToken);
             foreach (var record in group)
             {
                 record.Validate();
@@ -66,23 +99,39 @@ public sealed class HistoryJournal
         try
         {
             // Fixed-size batches keep resident memory bounded even after a long outage.
+            var batch = new List<(string Path, HistoryRecord Record)>();
+            ExceptionDispatchInfo? unreadable = null;
             foreach (var path in Directory.EnumerateFiles(PendingFolder, "*.json").Take(512))
             {
-                var record = await HistoryFiles.ReadAsync<HistoryRecord>(path, cancellationToken);
-                record.Validate();
-                if (Path.GetFileNameWithoutExtension(path) != record.Id)
-                    throw new UsageException(FailureKind.Storage, "history_pending_id_mismatch");
-                await store.AppendAsync(record, maximumGap, cancellationToken);
-                var month = DailyHistory.Month(JapaneseCalendar.Date(record.Delta.To));
-                var receipts = await ReceiptsAsync(month, cancellationToken);
-                if (!receipts.Ids.Contains(record.Id))
+                try
                 {
-                    receipts.Ids.Add(record.Id);
-                    await HistoryFiles.WriteAsync(ReceiptPath(month), receipts, cancellationToken);
+                    var record = await HistoryFiles.ReadAsync<HistoryRecord>(path, cancellationToken);
+                    record.Validate();
+                    if (Path.GetFileNameWithoutExtension(path) != record.Id)
+                        throw new UsageException(FailureKind.Storage, "history_pending_id_mismatch");
+                    batch.Add((path, record));
                 }
-                // Only acknowledged queue entries are removed; history and archive sources are kept.
-                File.Delete(path);
+                catch (Exception ex) when (ex is UsageException or IOException or UnauthorizedAccessException)
+                {
+                    unreadable = ExceptionDispatchInfo.Capture(ex);
+                    break;
+                }
             }
+            try
+            {
+                await store.AppendAsync(batch.Select(e => e.Record).ToArray(), maximumGap, cancellationToken);
+                await AcknowledgeAsync(batch, cancellationToken);
+            }
+            catch (UsageException) when (batch.Count > 1)
+            {
+                // A record the store rejects must not hold back the others before it.
+                foreach (var entry in batch)
+                {
+                    await store.AppendAsync(entry.Record, maximumGap, cancellationToken);
+                    await AcknowledgeAsync([entry], cancellationToken);
+                }
+            }
+            unreadable?.Throw();
             return new(PendingCount, null);
         }
         catch (UsageException ex) when (ex.Kind == FailureKind.Storage)

@@ -148,6 +148,9 @@ file表示はExplorerの`/select,`を使用します。任意path/URL/credential
 1. 本体だけが`HistoryService.LoadAsync(localProfile)`とローカル`StateStore`を所有。
 2. 起動時は保存済み`DailyHistory.Import(state)`をqueueへ投入。初回前のUsageを捏造しない。
 3. 通常pollでは`UsageEngine.Apply`が追加したdeltaと対応snapshotを`HistoryRecord.Create`へ渡す。
+   `state.json`の保存と履歴への記録は巡回ごとに1回まとめる。**先にstateを保存してから**記録する
+   （途中で強制終了しても、次の起動でstateの差分を取り込める。逆順では次の観測が履歴の区間と重なる）。
+   通知を出す場合と履歴を操作する場合は、その前に保存・記録する。
    journal保存失敗でもstateの唯一のrawを捨てず、取得/保存errorを明示。
 4. UIへpending状態とwriter/正確な保存先を渡す。query/graphはchildに必要な月集計だけ渡す。
 5. migration preview tokenと利用者確認を結び付け、本体のstate gate下でcopy/verify/settings切替。
@@ -163,4 +166,11 @@ file表示はExplorerの`/select,`を使用します。任意path/URL/credential
 - この確認は起動後の最初の取得の後と、日付（JST）が変わったときに行います。初回は過去の日別ファイルを読むため時間がかかりますが、画面と取得の排他は持ちません。
 - 古い差分は履歴フォルダだけが持つことになります。履歴フォルダを削除・初期化すると、その分は`state.json`から復元できません。
 - `state.json`の書き込みはインデントなしの1回です。`StateStore.JsonOptions`は履歴レコードIDの計算に使うため変更しません（固定IDのテストで保護）。
+
+## 書き込み量
+
+- `state.json`は巡回ごとに1回保存します。
+- 日別ファイル・月の要約・catalogは、1回の取得分をまとめて1回書きます。まとめた中に拒否される記録があるときは、1件ずつの書き込みに切り替えます。
+- 受領記録（保存済みのrecord ID）は、月ごとの`history-journal\<writer>\receipts\YYYY-MM.log`へ追記します。以前の`YYYY-MM.json`は読み続けます。書きかけの行は無視し、その記録は取り込み直します（同じIDなので二重になりません）。
+- 旧版に戻すと`.log`を読まないため、`state.json`に残る直近分を取り込み直します。元の日別ファイルがあれば二重になりません。
 - 増え方は `scripts/measure-history-growth.ps1`（読み取り専用）で確認できます。保存済みの差分数、消費0の割合、サービス・枠ごとの容量を表示し、アカウントIDは表示しません。

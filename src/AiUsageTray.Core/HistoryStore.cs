@@ -152,57 +152,81 @@ public sealed class HistoryStore
         return month;
     }
 
-    public async Task AppendAsync(HistoryRecord record, TimeSpan maximumGap, CancellationToken cancellationToken)
+    public Task AppendAsync(HistoryRecord record, TimeSpan maximumGap, CancellationToken cancellationToken) =>
+        AppendAsync([record], maximumGap, cancellationToken);
+
+    /// <summary>
+    /// Appends the records with one write per day file and month summary. Nothing is written when any of them
+    /// is rejected; a record that is already stored is not added twice.
+    /// </summary>
+    public async Task AppendAsync(IReadOnlyList<HistoryRecord> records, TimeSpan maximumGap,
+        CancellationToken cancellationToken)
     {
-        record.Validate();
+        if (records.Count == 0) return;
+        foreach (var record in records) record.Validate();
         await using var lease = await AcquireAsync(cancellationToken);
         var catalog = await CatalogAsync(cancellationToken);
-        var affected = new List<(DateOnly Date, HistoryRawDay Day, bool Added)>();
-        foreach (var date in record.AffectedDays())
+        var days = new SortedDictionary<DateOnly, (HistoryRawDay Day, HashSet<string> Ids)>();
+        var changed = new HashSet<DateOnly>();
+        foreach (var record in records)
+            foreach (var date in record.AffectedDays())
+            {
+                if (!days.TryGetValue(date, out var entry))
+                {
+                    var loaded = await LoadDayAsync(date, cancellationToken);
+                    days[date] = entry = (loaded, loaded.Records.Select(r => r.Id).ToHashSet());
+                }
+                if (!entry.Ids.Add(record.Id)) continue;
+                if (File.Exists(ArchivePath(date)))
+                    throw new UsageException(FailureKind.Storage, "history_archived_month_is_sealed");
+                entry.Day.Records.Add(record);
+                changed.Add(date);
+            }
+        var projections = new List<(DateOnly Date, IReadOnlyList<DailyHistorySlice> Slices)>();
+        foreach (var (date, entry) in days)
         {
-            var day = await LoadDayAsync(date, cancellationToken);
-            var added = day.Records.All(r => r.Id != record.Id);
-            if (added && File.Exists(ArchivePath(date)))
-                throw new UsageException(FailureKind.Storage, "history_archived_month_is_sealed");
-            affected.Add((date, day, added));
+            var previousDay = days.TryGetValue(date.AddDays(-1), out var held)
+                ? held.Day : await TryLoadPreviousDayAsync(date, cancellationToken);
+            projections.Add((date, DailyHistory.Project(date, entry.Day.Records, maximumGap, previousDay.Records)));
         }
-        foreach (var entry in affected)
-            if (entry.Added) entry.Day.Records.Add(record);
-        var projections = new List<(DateOnly Date, HistoryRawDay Day, bool Added, IReadOnlyList<DailyHistorySlice> Slices)>();
-        foreach (var entry in affected)
-            projections.Add((entry.Date, entry.Day, entry.Added, DailyHistory.Project(entry.Date, entry.Day.Records, maximumGap,
-                (await TryLoadPreviousDayAsync(entry.Date, cancellationToken)).Records)));
         var months = new Dictionary<string, HistoryMonth>();
-        foreach (var entry in affected)
+        foreach (var date in days.Keys)
         {
-            var name = DailyHistory.Month(entry.Date);
+            var name = DailyHistory.Month(date);
             if (months.ContainsKey(name)) continue;
-            var summary = SummaryPath(entry.Date);
+            var summary = SummaryPath(date);
             var loaded = File.Exists(summary)
-                ? await LoadMonthAsync(entry.Date, cancellationToken)
+                ? await LoadMonthAsync(date, cancellationToken)
                 : Directory.Exists(Path.GetDirectoryName(summary)!)
-                    ? await RebuildMonthAsync(entry.Date, maximumGap, cancellationToken)
+                    ? await RebuildMonthAsync(date, maximumGap, cancellationToken)
                     : new HistoryMonth(1, WriterId, name, []) { Projection = DailyHistory.ProjectionRevision };
             months[name] = loaded.Projection >= DailyHistory.ProjectionRevision ? loaded
-                : await TryRebuildAsync(entry.Date, maximumGap, loaded, cancellationToken);
+                : await TryRebuildAsync(date, maximumGap, loaded, cancellationToken);
         }
-        var previous = catalog.Items.Find(i => i.Key == record.Snapshot.Key);
-        catalog.Items.RemoveAll(i => i.Key == record.Snapshot.Key);
-        var at = record.Snapshot.ObservedAt;
-        catalog.Items.Add(new(record.Snapshot.Key,
-            previous is not null && previous.FirstObservation < at ? previous.FirstObservation : at,
-            previous is not null && previous.LastObservation > at ? previous.LastObservation : at));
-        await HistoryFiles.WriteAsync(Resolve("catalog.json"), catalog, cancellationToken);
-        foreach (var (date, day, added, slices) in projections)
+        foreach (var record in records)
         {
-            if (added)
-                await HistoryFiles.WriteAsync(Resolve(RawRelative(date)), day, cancellationToken);
-            // Replay also repairs a crash between raw persistence and summary replacement.
+            var previous = catalog.Items.Find(i => i.Key == record.Snapshot.Key);
+            catalog.Items.RemoveAll(i => i.Key == record.Snapshot.Key);
+            var at = record.Snapshot.ObservedAt;
+            catalog.Items.Add(new(record.Snapshot.Key,
+                previous is not null && previous.FirstObservation < at ? previous.FirstObservation : at,
+                previous is not null && previous.LastObservation > at ? previous.LastObservation : at));
+        }
+        await HistoryFiles.WriteAsync(Resolve("catalog.json"), catalog, cancellationToken);
+        foreach (var date in changed.Order())
+            await HistoryFiles.WriteAsync(Resolve(RawRelative(date)), days[date].Day, cancellationToken);
+        // Replay also repairs a crash between raw persistence and summary replacement.
+        foreach (var (date, slices) in projections)
+        {
             var month = months[DailyHistory.Month(date)];
             month.Slices.RemoveAll(s => s.Date == date);
             month.Slices.AddRange(slices);
+        }
+        foreach (var (name, month) in months)
+        {
             month.Slices.Sort((a, b) => a.Date.CompareTo(b.Date));
-            await HistoryFiles.WriteAsync(SummaryPath(date), month, cancellationToken);
+            await HistoryFiles.WriteAsync(SummaryPath(days.Keys.First(d => DailyHistory.Month(d) == name)),
+                month, cancellationToken);
         }
         await RefreshOneStaleMonthAsync(months.Keys.ToHashSet(), maximumGap, cancellationToken);
     }

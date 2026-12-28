@@ -740,6 +740,63 @@ static class HistoryTests
             File.Delete(Path.Combine(f.Store.Root, "catalog.json"));
             await Reject(() => f.Store.CatalogAsync(default));
         });
+        TestFiles("history batch append writes the same files as one record at a time", async f =>
+        {
+            var midnight = At.AddDays(1);
+            HistoryRecord[] records =
+            [
+                Record(At, At.AddMinutes(5)), Record(midnight.AddMinutes(-3), midnight.AddMinutes(3), 4),
+                Record(midnight.AddMinutes(3), midnight.AddMinutes(8), 2), Record(At, At.AddMinutes(5))
+            ];
+            foreach (var record in records) await f.Store.AppendAsync(record, Gap, default);
+            var batched = new HistoryStore(Path.Combine(f.Folder, "batched"), f.Writer);
+            await batched.AppendAsync(records, Gap, default);
+            foreach (var file in Directory.EnumerateFiles(f.Store.Root, "*.json", SearchOption.AllDirectories))
+                Equal(await File.ReadAllTextAsync(file),
+                    await File.ReadAllTextAsync(Path.Combine(batched.Root, Path.GetRelativePath(f.Store.Root, file))));
+        });
+        TestFiles("history receipts are appended, keep the older format and do not let a rejected record block others", async f =>
+        {
+            var journal = new HistoryJournal(f.Profile, f.Writer);
+            var receipts = Path.Combine(f.Profile, "history-journal", f.Writer, "receipts");
+            var older = Record(At, At.AddMinutes(5));
+            Directory.CreateDirectory(receipts);
+            await File.WriteAllTextAsync(Path.Combine(receipts, "2026-10.json"), JsonSerializer.Serialize(
+                new HistoryReceiptMonth(1, f.Writer, "2026-10", [older.Id]), StateStore.JsonOptions));
+            var legacy = await File.ReadAllTextAsync(Path.Combine(receipts, "2026-10.json"));
+            var next = Record(At.AddMinutes(5), At.AddMinutes(10), 2);
+            await journal.EnqueueAsync([older, next], default);
+            Equal(1, journal.PendingCount);
+            True((await journal.FlushAsync(f.Store, Gap, default)).Saved);
+            Equal(legacy, await File.ReadAllTextAsync(Path.Combine(receipts, "2026-10.json")));
+            await journal.EnqueueAsync([older, next], default);
+            Equal(0, journal.PendingCount);
+
+            // A line cut short by a crash only queues that record again; the store does not add it twice.
+            var log = Path.Combine(receipts, "2026-10.log");
+            await File.WriteAllTextAsync(log, next.Id[..20]);
+            await journal.EnqueueAsync([next], default);
+            Equal(1, journal.PendingCount);
+            True((await journal.FlushAsync(f.Store, Gap, default)).Saved);
+            await journal.EnqueueAsync([next], default);
+            Equal(0, journal.PendingCount);
+
+            // An archived month rejects its late record; the records queued before it are still stored.
+            await f.Store.ArchiveAsync(Day, At.AddMonths(1), default);
+            var late = Enumerable.Range(0, 20).Select(i =>
+                Record(At.AddMinutes(20 + 5 * i), At.AddMinutes(25 + 5 * i))).MaxBy(r => r.Id, StringComparer.Ordinal)!;
+            var others = Enumerable.Range(0, 6).Select(i => Record(At.AddMonths(1).AddMinutes(5 * i),
+                At.AddMonths(1).AddMinutes(5 * i + 5), snapshot: Snapshot(At.AddMonths(1).AddMinutes(5 * i + 5)) with
+                { Window = new(WindowKind.Monthly, At.AddDays(20), At.AddDays(51)) })).ToArray();
+            await journal.EnqueueAsync([late, .. others], default);
+            var status = await journal.FlushAsync(f.Store, Gap, default);
+            Equal("history_archived_month_is_sealed", status.Error);
+            var pending = Directory.EnumerateFiles(Path.Combine(f.Profile, "history-journal", f.Writer, "pending"))
+                .Select(Path.GetFileNameWithoutExtension).ToArray();
+            True(pending.Contains(late.Id));
+            var first = others.Where(r => string.CompareOrdinal(r.Id, late.Id) < 0).Select(r => r.Id).ToArray();
+            True(first.Length > 0 && !pending.Intersect(first).Any());
+        });
         TestFiles("history destination offline retains queue and resumes without duplicates", async f =>
         {
             var journal = new HistoryJournal(f.Profile, f.Writer);

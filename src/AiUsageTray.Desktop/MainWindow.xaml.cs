@@ -43,6 +43,19 @@ public partial class MainWindow : Window
             bool FailureApplies(string accountId) => failure is not null &&
                 (accounts.Length <= 1 || string.Equals(primaryEntry?.Profile.ExpectedAccount, accountId, StringComparison.OrdinalIgnoreCase));
             content.Children.Add(Label(ConnectionText.Name(provider), 16, true));
+            // A stopped account comes first: below its quotas the warning would be out of sight.
+            bool outageShown = false;
+            foreach (var account in accounts)
+            {
+                if (app.State.Outages.FirstOrDefault(o => o.Slot == account.Profile.Id &&
+                        FetchOutages.IsVisible(o, DateTimeOffset.UtcNow)) is not { } outage) continue;
+                outageShown |= account.IsPrimary;
+                content.Children.Add(new TextBlock
+                {
+                    Text = (accounts.Length > 1 ? account.Name + ": " : "") + ConnectionText.Outage(outage, account.Profile, locale),
+                    Foreground = (Brush)FindResource("WarningBrush"), TextWrapping = TextWrapping.Wrap
+                });
+            }
             if (accounts.Length == 1)
             {
                 var identity = accounts[0].Profile.Identity;
@@ -130,7 +143,7 @@ public partial class MainWindow : Window
                     Foreground = (Brush)FindResource("WarningBrush"), TextWrapping = TextWrapping.Wrap
                 });
             }
-            if (failure is not null)
+            if (failure is not null && !outageShown)
                 content.Children.Add(new TextBlock
                 {
                     Text = (accounts.Length > 1 && primaryEntry is not null ? primaryEntry.Name + ": " : "") + ConnectionText.Failure(failure, locale),

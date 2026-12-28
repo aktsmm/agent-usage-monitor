@@ -72,7 +72,8 @@ public enum UiText
     HistoryOverviewChanged, HistoryGraphGuidanceAbove, HistoryPeriodDenominator, HistoryOverviewFallback, HistoryShowGraph,
     HistoryCumulative, BucketChat, BucketCompletions, BucketPremium, HistoryGraphName, HistoryGraphHelp,
     ShowAllCopilotBuckets, ShowAllCopilotBucketsNote, HistoryOverviewCount, HistoryOverviewSelected, PeriodUnitsExplanation,
-    PeriodFewRecords, HistoryRecoveryExcluded
+    PeriodFewRecords, HistoryRecoveryExcluded, OutageLine, OutageHintGithub, OutageHintVscode, OutageHintCodex,
+    OutageHintSettings, OutageHintWait
 }
 
 public sealed class UiLocalizer

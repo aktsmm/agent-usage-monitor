@@ -29,6 +29,8 @@ public sealed class TrayHost
     private readonly HashSet<Provider> verifiedSelections = [];
     private readonly HashSet<string> verifiedAccounts = [];
     private DateOnly releasedOn;
+    private readonly List<HistoryRecord> unrecorded = [];
+    private bool unsaved;
     private static HashSet<string> ExtraAccountIds(DesktopSettings s) => s.ExtraAccounts.Select(p => p.ExpectedAccount).OfType<string>().ToHashSet();
     private bool IsVisible(QuotaSnapshot s) => verifiedSelections.Contains(s.Key.Account.Provider) || verifiedAccounts.Contains(s.Key.Account.Id);
     private UsageState state = new();
@@ -346,10 +348,11 @@ public sealed class TrayHost
                     {
                         int before = state.Deltas.Count;
                         UsageEngine.Apply(state, usage, DateTimeOffset.UtcNow);
-                        await RecordHistoryAsync(before, stopping.Token);
+                        unrecorded.AddRange(NewRecords(before));
                         verifiedSelections.Add(provider);
                     }
-                    await store!.SaveAsync(state, stopping.Token);
+                    unsaved = true;
+                    await CommitAsync(stopping.Token);
                     RefreshUsageStrip();
                     RequestRefresh();
                 }
@@ -471,6 +474,8 @@ public sealed class TrayHost
                             case "history":
                                 if (caller != panelPid || request.History is null || historyCommands is null)
                                     throw new UsageException(FailureKind.Forbidden, "ipc_history_owner_required");
+                                // Show and archive what has been read so far, not only the last finished polling cycle.
+                                await CommitAsync(deadline.Token);
                                 historyResponse = await historyCommands.ExecuteAsync(request.History, deadline.Token);
                                 if (historyResponse.Success && request.History.Action == HistoryAction.Archive &&
                                     request.History.Month is { } archived)
@@ -551,7 +556,7 @@ public sealed class TrayHost
         var display = new UsageState
         {
             Rules = state.Rules, QuotaRules = state.QuotaRules,
-            Polling = state.Polling, Latest = state.Latest.Where(IsVisible).ToList()
+            Polling = state.Polling, Latest = state.Latest.Where(IsVisible).ToList(), Outages = state.Outages.ToList()
         };
         var quotas = display.Latest.Select(s => new QuotaView(s.Key,
             Budgets.Summarize(state, s, false), Budgets.Summarize(state, s, true))).ToList();
@@ -589,6 +594,11 @@ public sealed class TrayHost
                 verifiedSelections.Remove(provider);
             state.Bind(provider, updated.SelectionId(provider), ExtraAccountIds(updated));
         }
+        // An outage belongs to one connection: drop it when that account is changed, disabled or removed.
+        var connected = previous.Profiles().ToDictionary(p => p.Id, DesktopSettings.SelectionId);
+        var kept = updated.Profiles().Where(p => p.Enabled && connected.GetValueOrDefault(p.Id) == DesktopSettings.SelectionId(p))
+            .Select(p => p.Id).ToHashSet();
+        state.Outages.RemoveAll(o => !kept.Contains(o.Slot));
         await store!.SaveAsync(state, cancellationToken);
         settings = updated;
         RefreshUsageStrip();
@@ -638,12 +648,12 @@ public sealed class TrayHost
                 next[profile.Id] = DateTimeOffset.UtcNow + Polling.NextDelay(state.Polling, counts[profile.Id], retry);
                 int before = state.Deltas.Count;
                 var notices = UsageEngine.Apply(state, result, DateTimeOffset.UtcNow);
-                await RecordHistoryAsync(before, stopping.Token);
+                unrecorded.AddRange(NewRecords(before));
+                unsaved = true;
                 if (result.Succeeded && expected is not null) verifiedAccounts.Add(expected);
-                await store!.SaveAsync(state, stopping.Token);
+                var outage = FetchOutages.Record(state, profile.Id, result, DateTimeOffset.UtcNow);
                 RefreshUsageStrip();
-                if (notices.Count > 0)
-                    tray.Notify(Locale.Text(UiText.AgentUsage), string.Join("\n", notices.Select(NoticeText)));
+                await NotifyAsync(notices, outage);
             }
             finally { stateGate.Release(); }
         }
@@ -696,18 +706,22 @@ public sealed class TrayHost
                         next[provider] = DateTimeOffset.UtcNow + Polling.NextDelay(state.Polling, counts[provider], retry);
                         int before = state.Deltas.Count;
                         var notices = UsageEngine.Apply(state, result, DateTimeOffset.UtcNow);
-                        await RecordHistoryAsync(before, stopping.Token);
+                        unrecorded.AddRange(NewRecords(before));
+                        unsaved = true;
                         if (result.Succeeded) verifiedSelections.Add(provider);
-                        await store!.SaveAsync(state, stopping.Token);
+                        var outage = FetchOutages.Record(state, AccountNames.PrimaryId(provider), result, DateTimeOffset.UtcNow);
                         RefreshUsageStrip();
-                        if (notices.Count > 0)
-                            tray.Notify(Locale.Text(UiText.AgentUsage), string.Join("\n", notices.Select(NoticeText)));
+                        await NotifyAsync(notices, outage);
                     }
                     finally { stateGate.Release(); }
                 }
                 await PollExtraAccountsAsync(extraCounts, extraNext);
                 await stateGate.WaitAsync(stopping.Token);
-                try { await history!.RetryAsync(state.Polling.MaximumAge, stopping.Token); }
+                try
+                {
+                    await CommitAsync(stopping.Token);
+                    await history!.RetryAsync(state.Polling.MaximumAge, stopping.Token);
+                }
                 finally { stateGate.Release(); }
                 var today = JapaneseCalendar.Date(DateTimeOffset.UtcNow);
                 if (releasedOn != today)
@@ -772,19 +786,50 @@ public sealed class TrayHost
         }
     }
 
-    private async Task RecordHistoryAsync(int firstDelta, CancellationToken cancellationToken)
+    private HistoryRecord[] NewRecords(int firstDelta) => state.Deltas.Skip(firstDelta).Select(delta =>
     {
-        var records = state.Deltas.Skip(firstDelta).Select(delta =>
-        {
-            var snapshot = state.Latest.Single(s => s.Key == delta.Key && s.PeriodId == delta.PeriodId);
-            return HistoryRecord.Create(snapshot, delta);
-        }).ToArray();
+        var snapshot = state.Latest.Single(s => s.Key == delta.Key && s.PeriodId == delta.PeriodId);
+        return HistoryRecord.Create(snapshot, delta);
+    }).ToArray();
+
+    // One save per polling cycle. The state goes first: if the process is killed in between, the next start
+    // imports the state's deltas into history, whereas history ahead of the state would overlap the next reading.
+    private async Task CommitAsync(CancellationToken cancellationToken)
+    {
+        if (!unsaved) return;
+        await store!.SaveAsync(state, cancellationToken);
+        unsaved = false;
+        var records = unrecorded.ToArray();
+        unrecorded.Clear();
+        await RecordHistoryAsync(records, cancellationToken);
+    }
+
+    private async Task RecordHistoryAsync(IReadOnlyList<HistoryRecord> records, CancellationToken cancellationToken)
+    {
+        if (records.Count == 0) return;
         try { await history!.RecordAsync(records, state.Polling.MaximumAge, cancellationToken); }
         catch (Exception ex) when (ex is UsageException or IOException or UnauthorizedAccessException)
         {
-            // Primary state still persists below; it remains the raw source if journal persistence fails.
+            // The state keeps these deltas; it remains the raw source if journal persistence fails.
             lastError = ex is UsageException usage ? usage.SafeCode : "history_local_journal_unavailable:" + ex.GetType().Name;
         }
+    }
+
+    // What was announced must be on disk first, so that a restart does not announce it again.
+    private async Task NotifyAsync(IReadOnlyList<NotificationCandidate> notices, FetchOutage? outage)
+    {
+        if (notices.Count == 0 && outage is null) return;
+        await CommitAsync(stopping.Token);
+        var messages = notices.Select(NoticeText).ToList();
+        var entries = settings.Accounts();
+        if (outage is not null && entries.FirstOrDefault(e => e.Profile.Id == outage.Slot) is { Preference.Visible: true } entry)
+        {
+            var name = ConnectionText.Name(entry.Profile.Provider);
+            if (entries.Count(e => e.Profile.Provider == entry.Profile.Provider && e.Profile.Enabled) > 1)
+                name += " · " + entry.Name;
+            messages.Add(name + ": " + ConnectionText.Outage(outage, entry.Profile, Locale));
+        }
+        if (messages.Count > 0) tray.Notify(Locale.Text(UiText.AgentUsage), string.Join("\n", messages));
     }
 
     private string NoticeSubject(NotificationCandidate n) =>
@@ -838,7 +883,11 @@ public sealed class TrayHost
         if (server is not null) await server;
         if (discoveryRun is not null) await discoveryRun;
         diagnostics?.Write(HostEvent.Saving, shutdownReason);
-        if (store is not null && initialized) await store.SaveAsync(state, CancellationToken.None);
+        if (store is not null && initialized)
+        {
+            unsaved = true;
+            await CommitAsync(CancellationToken.None);
+        }
         discoveryCancellation?.Dispose();
         Microsoft.Win32.SystemEvents.PowerModeChanged -= PowerChanged;
         diagnostics?.Write(HostEvent.Disposing, shutdownReason);

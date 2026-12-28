@@ -159,12 +159,14 @@ public sealed class UsageState
     public List<UsageFailure> Failures { get; set; } = [];
     // Open "reading dropped to 0" episodes; see UsageEngine. Normally empty, and older state files simply lack it.
     public List<RecoveryTarget> Recoveries { get; set; } = [];
+    public List<FetchOutage> Outages { get; set; } = [];
 
     public void Validate()
     {
         if (Version != 1 || Rules is null || Polling is null || QuotaRules is null || ProviderBindings is null ||
             Latest is null || Baselines is null || Deltas is null || Notifications is null || Failures is null ||
-            Recoveries is null || Recoveries.Any(r => r is null || r.Key is null || r.Peak <= 0))
+            Recoveries is null || Recoveries.Any(r => r is null || r.Key is null || r.Peak <= 0) ||
+            Outages is null || Outages.Any(o => o is null || string.IsNullOrWhiteSpace(o.Slot) || o.Code is null))
             throw new UsageException(FailureKind.Storage, "Invalid state shape or version.");
         Rules.Validate();
         Polling.Validate();

@@ -35,6 +35,7 @@ public static class HistoryRetention
             state.Deltas.RemoveAll(d => d.To < cutoff && verifiedArchivedRecords.Contains(exported[d]));
         }
         state.Failures.RemoveAll(f => f.AttemptedAt < cutoff);
+        state.Outages.RemoveAll(o => o.LastAttempt < cutoff);
         var active = state.Latest.Select(s => (s.Key, s.PeriodId)).ToHashSet();
         state.Recoveries.RemoveAll(r => !active.Contains((r.Key, r.PeriodId)));
         state.Notifications.RemoveAll(n => n.CreatedAt < cutoff && !active.Contains((n.Key, n.PeriodId)));
